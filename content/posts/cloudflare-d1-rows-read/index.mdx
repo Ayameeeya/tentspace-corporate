@@ -1,0 +1,138 @@
+---
+title: "Cloudflare D1のrows read削減ガイド｜課金されるスキャン行数の減らし方"
+description: "Cloudflare D1の課金対象であるrows read（スキャン行数）を減らす設計手順をまとめます。meta.rows_readでの測定方法、EXPLAIN QUERY PLANでのフルスキャン検出、インデックス設計の損得計算、LIMITや列の絞り込みが効かない理由まで整理します。"
+date: "2026-12-05"
+slug: "cloudflare-d1-rows-read"
+categories: ["テクノロジー"]
+tags: ["Cloudflare", "D1", "データベース", "コスト設計"]
+draft: false
+ogImage: "/blog-assets/cloudflare-d1-rows-read/featured.jpg"
+experiment:
+  pillar: "build-public"
+  hook: "howto"
+  cta: "inquiry"
+  targetKw: "Cloudflare D1 rows read"
+  utmCampaign: "cloudflare-d1-rows-read"
+---
+
+結論から言うと、Cloudflare D1のrows read（読み取り行数課金）は、インデックスとクエリの書き方で桁が変わります。そして直感に反して、`LIMIT`を付けても、`SELECT`の列を絞っても、スキャン行数はほぼ減りません。減らす手順は「`meta.rows_read`で測る → `EXPLAIN QUERY PLAN`でフルスキャンを特定する → インデックスを張る → クエリを書き換える」の4段。この順番を崩さないことがすべてです。
+
+以前の記事で、D1の課金対象が「返した行数ではなくスキャンした行数」であることを整理しました。となると次の疑問は当然「で、どう減らすのか」。今回はその設計段の話です。
+
+<LinkCard slug="cloudflare-d1-pricing" />
+
+## なぜ減らす価値があるのか——単価より「枠の食い潰し方」
+
+おさらいとして、D1の読み取りはWorkers Paid（月$5）に250億行/月が含まれ、超過は100万行あたり$0.001。無料プランは1日500万行です。単価だけ見れば激安ですが、フルスキャンは枠の食い潰し方が暴力的です。
+
+机上の計算をひとつ。10万行のテーブルに、インデックスの効かない`WHERE`で1日1万回クエリを打つとします。1回のスキャンが10万行なので、1日で10億行。月に300億行です。Paidの250億行の枠を普通に超えますし、無料プランなら初日の500万行で止まります。これがインデックス一本で「探した数行ぶん」まで落ちる。単価の問題ではなく、桁の問題なんです。
+
+実例もあります。76.5万行程度のテーブルを持つ公開サイトで月1,276億行の読み取りが発生し、請求$134.14の95%が読み取り課金だったという報告。報告者は複合インデックスとANALYZE、キャッシュの追加で読み取りを95%削減したそうです（[外部の実例報告](https://fullstacksveltekit.com/blog/cloudflare-d1-bill)）。テーブルが数十万行でも、スキャン行数は億の単位に膨らむという見本です。
+
+## 手順1: まず測る——`meta.rows_read`を見ずに最適化しない
+
+最初にやることはインデックスを張ることではなく、測ることです。D1はクエリ結果に`meta`オブジェクトを付けて返します。
+
+```javascript
+const { results, meta } = await env.DB
+  .prepare('SELECT * FROM posts WHERE user_id = ?1')
+  .bind(userId)
+  .all();
+
+console.log(meta.rows_read, meta.rows_written, meta.duration);
+```
+
+見るのは`rows_read`です。「返ってきた行数」と`rows_read`が大きくズレているクエリが、課金を膨らませている犯人。たとえば結果が20行なのに`rows_read`が10万なら、そのクエリはテーブルを総なめしています。
+
+アプリ全体の傾向はダッシュボードのRow Metricsでも追えますが、クエリ単位の特定は`meta`が確実です。主要なクエリに一度ログを仕込んで、1リクエストあたりのスキャン行数を台帳にしておく。地味ですが、ここを飛ばすと後の対策が全部当てずっぽうになります。
+
+## 手順2: `EXPLAIN QUERY PLAN`でフルスキャンを特定する
+
+`rows_read`が膨らんでいるクエリを見つけたら、原因を実行計画で確かめます。D1はSQLiteベースなので、`EXPLAIN QUERY PLAN`が使えます。
+
+```sql
+EXPLAIN QUERY PLAN
+SELECT * FROM posts WHERE user_id = 42;
+```
+
+出力の読み方はシンプルで、見るのは行頭の2単語だけです。
+
+- `SCAN posts` — テーブルの全行スキャン。課金が膨らむ側
+- `SEARCH posts USING INDEX idx_posts_user_id (user_id=?)` — インデックス探索。目指す側
+
+`SCAN`と出たクエリが対策対象です。`EXPLAIN QUERY PLAN`自体の仕様は[SQLiteの公式ドキュメント](https://www.sqlite.org/eqp.html)にまとまっています。クエリは実行されないので、本番のデータベースに対して安全に試せます。
+
+## 減らないパターン3つ——`LIMIT`と列の絞り込みは効かない
+
+ここが今回いちばん伝えたいところです。「減らしたつもりが減っていない」パターンが3つあります。rows readは「スキャンした行数」なので、返す量を削る系の対策はほぼ無力なんです。
+
+**1. `SELECT`の列を絞る。** `SELECT *`を`SELECT id, title`に変えても、スキャンする行数は同じです。D1のカウントは行単位で、行のサイズや列数は影響しません。1KBの行も100KBの行も1行は1行。転送量やメモリには効きますが、課金行数には効きません。
+
+**2. `LIMIT`を付ける。** `ORDER BY created_at DESC LIMIT 10`というよくあるクエリ。`created_at`にインデックスがなければ、SQLiteは全行を読んでソートしてから先頭10行を返します。つまり`LIMIT 10`でもスキャンは全行。`LIMIT`が効くのは、インデックスで「並び順のまま先頭から拾える」ときだけです。
+
+**3. `COUNT(*)`。** 件数を1個返すだけのクエリですが、数えるためには行を読む必要があります。10万行のテーブルの`COUNT(*)`は、おおよそ10万行ぶんのスキャンです。画面を開くたびに全件カウントを走らせる設計は、返す値が小さいぶん気づきにくい割に、確実に枠を食います。
+
+共通するのは「出力を減らす」と「読む量を減らす」は別物だということ。減らすべきは読む量のほうで、その手段がインデックスとクエリの書き換えです。
+
+## 手順3: インデックスを張る——損得は単価差1000倍で考える
+
+`SCAN`になっているクエリの`WHERE`と`ORDER BY`に使っている列へ、インデックスを張ります。
+
+```sql
+CREATE INDEX idx_posts_user_created
+ON posts (user_id, created_at DESC);
+```
+
+複合インデックスの列順には定石があります。**等価比較（`=`）に使う列を先に、範囲比較（`<`や`>`）やソートに使う列を後に**。上の例なら「`user_id`で絞って`created_at`順に並べる」クエリがインデックスだけで解決し、`SCAN`が`SEARCH`に変わります。張ったら`EXPLAIN QUERY PLAN`で`SEARCH ... USING INDEX`に変わったことを確認し、`meta.rows_read`の前後を記録する。ここまでが1セットです。
+
+公式ドキュメントも、インデックスがクエリを速くするだけでなくrows readを減らして課金に直接効くことを明記しています。
+
+<LinkCard url="https://developers.cloudflare.com/d1/best-practices/use-indexes/" title="Use indexes（Cloudflare D1公式ドキュメント）" />
+
+「でもインデックスは書き込みを増やすのでは」という心配には、単価で答えが出ます。インデックスを1本張ると、`INSERT`のたびにインデックス更新ぶんの書き込みが増えます。ただしD1の単価は読み取り$0.001/100万行に対して書き込み$1.00/100万行——1000倍差とはいえ、先ほどの机上の例で数えると、1日1万件の`INSERT`に対する追加書き込みは月30万行で$0.30相当。一方で読み取りは月300億行から数十万行の桁まで落ちます。読み取りはテーブル行数×クエリ回数の掛け算で膨らむのに対し、書き込みの増分はINSERT件数に比例します。`WHERE`に使う列への適切なインデックスは、ほぼ確実にペイします。
+
+逆に効かないインデックスもあります。真偽値のような値の種類が少ない列への単独インデックスは絞り込みにならず、`LIKE '%キーワード%'`のような中間一致はインデックスを使えません（前方一致`LIKE 'キーワード%'`なら使える余地があります）。張ること自体が目的化しないよう、効果は毎回`meta.rows_read`で確かめます。
+
+## 手順4: クエリを書き換える——OFFSETページングと全件カウントをやめる
+
+インデックスを張っても`rows_read`が残るのは、クエリの形そのものがスキャンを要求しているケースです。代表は2つ。
+
+**OFFSETページングをkeysetページングに変える。** `LIMIT 20 OFFSET 10000`は、1万20行を読んで最初の1万行を捨てます。ページが進むほどスキャンが線形に増える構造です。直前ページの末尾の値を境界にすれば、どのページでも読むのは20行+αで済みます。
+
+```sql
+-- OFFSET型: ページが進むほどrows_readが増える
+SELECT * FROM posts ORDER BY created_at DESC LIMIT 20 OFFSET 10000;
+
+-- keyset型: 直前ページ末尾のcreated_atを境界に渡す
+SELECT * FROM posts
+WHERE created_at < ?1
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+`created_at`のインデックスが前提ですが、「次へ」を深く辿られても課金が一定になります。
+
+**全件カウントを集計値の保持に変える。** 表示のたびに`COUNT(*)`でテーブルを総なめする代わりに、カウンタ行を別テーブルに持って`INSERT`時に+1します。増えるのは書き込み1行（$1.00/100万行側）、消えるのは表示のたびのテーブル全行スキャン（読み取り側の桁）。読み書きの単価差を踏まえても、読み取り回数が多い画面ならこちらが安くつきます。厳密な整合が要らない表示件数なら、多少の誤差を許してさらに緩く運用できます。
+
+## 順番を間違えない——レプリカとキャッシュは最後
+
+まとめます。D1のrows read削減は、この順番で上から潰します。
+
+1. **測る**: `meta.rows_read`をクエリ単位で記録する。返した行数とのズレが異常のサイン
+2. **特定する**: `EXPLAIN QUERY PLAN`で`SCAN`を見つける
+3. **張る**: `WHERE`・`ORDER BY`の列に複合インデックス。前後の`rows_read`で効果を確認
+4. **書き換える**: OFFSETページングと全件カウントのような「形がスキャンを要求するクエリ」を直す
+
+read replicationやキャッシュ層をこのリストに入れていないのは意図的です。レプリカはレイテンシ（距離）の問題を解決しますが、rows_readは同じようにカウントされます。キャッシュ層に至っては、D1より読み取り単価の高いKVを前段に挟むと逆効果になる構造があり、これは別記事で整理しました。
+
+<LinkCard slug="cloudflare-d1-kv-cache" />
+
+「返した行数ではなく、スキャンした行数」。料金記事ではこれを落とし穴として書きましたが、設計段から見れば逆に使えるルールです。スキャンさえ制御すれば、返す行数やデータ量を気にせず250億行の枠に収まり続けられる。`meta.rows_read`という答え合わせの計器が全クエリに付いてくるのだから、使わない手はありません。
+
+### 出典
+
+- [Cloudflare D1 Pricing](https://developers.cloudflare.com/d1/platform/pricing/)（読み取り・書き込み単価、プラン枠。2026年9月の料金記事執筆時点で確認）
+- [Use indexes - Cloudflare D1](https://developers.cloudflare.com/d1/best-practices/use-indexes/)（インデックスによるrows read削減）
+- [EXPLAIN QUERY PLAN - SQLite](https://www.sqlite.org/eqp.html)（実行計画の読み方）
+- [How I Reduced My Cloudflare D1 Bill](https://fullstacksveltekit.com/blog/cloudflare-d1-bill)（$134請求と95%削減の外部実例。2026年9月の料金記事執筆時点で確認）
+- [D1 Read replication](https://developers.cloudflare.com/d1/best-practices/read-replication/)（レプリカはrows_read課金を減らさない。2026年9月の既存記事執筆時点で確認）
